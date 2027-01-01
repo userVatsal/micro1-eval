@@ -1,0 +1,554 @@
+{
+ "files": {
+  "quanttrap/__init__.py": "\"\"\"QuantTrap: an eval of market-convention and judgment traps in quantitative finance.\"\"\"\n\n__version__ = \"1.0.0\"\n",
+  "quanttrap/grader.py": "\"\"\"Deterministic grader. No LLM judge is used anywhere.\n\nPipeline for one response:\n1. ``extract_answer``: take the LAST JSON object containing an ``\"answer\"`` key\n   (models often echo the format instruction earlier in their reasoning, so the\n   last one wins). Falls back to a ``Final answer: ...`` line if no JSON exists.\n2. ``normalise``: strip units/formatting that a human expert would also ignore\n   (%, GBP, £, $, thousands separators, unicode minus, surrounding quotes).\n3. Compare with the reference answer under the task's tolerance.\n4. If wrong, check whether the value matches a known *trap* (diagnostic label).\n\nOutcomes: ``pass`` | ``fail`` | ``format_error`` (no parseable answer).\n\"\"\"\n\nfrom __future__ import annotations\n\nimport json\nimport re\nfrom typing import Any\n\n_DECODER = json.JSONDecoder()\n_NUM_RE = re.compile(r\"[-+]?\\d*\\.?\\d+(?:[eE][-+]?\\d+)?\")\n\n\ndef extract_answer(text: str) -> tuple[bool, Any]:\n    \"\"\"Return (found, value).\"\"\"\n    if not text:\n        return False, None\n    # 1) last JSON object with an \"answer\" key\n    for i in range(len(text) - 1, -1, -1):\n        if text[i] != \"{\":\n            continue\n        try:\n            obj, _ = _DECODER.raw_decode(text[i:])\n        except ValueError:\n            continue\n        if isinstance(obj, dict) and \"answer\" in obj:\n            return True, obj[\"answer\"]\n    # 2) fallback: \"final answer: X\" / \"answer: X\" (last occurrence)\n    matches = re.findall(r\"(?:final\\s+answer|answer)\\s*[:=]\\s*([^\\n]+)\", text, flags=re.I)\n    if matches:\n        return True, matches[-1].strip().strip(\"*` \")\n    return False, None\n\n\ndef to_number(v: Any) -> float | None:\n    if isinstance(v, bool):\n        return None\n    if isinstance(v, (int, float)):\n        return float(v)\n    if isinstance(v, str):\n        s = v.strip().replace(\"−\", \"-\").replace(\"–\", \"-\").replace(\",\", \"\")\n        s = re.sub(r\"(?i)(gbp|usd|£|\\$|%|pp|bps)\", \"\", s).strip()\n        neg_paren = s.startswith(\"(\") and s.endswith(\")\")\n        m = _NUM_RE.search(s)\n        if not m:\n            return None\n        x = float(m.group())\n        return -abs(x) if neg_paren else x\n    return None\n\n\ndef _tol(tol: dict, target: float) -> float:\n    if \"abs\" in tol:\n        return float(tol[\"abs\"])\n    return abs(target) * float(tol[\"rel\"])\n\n\ndef _close(x: float, target: float, tol: dict) -> bool:\n    return abs(x - target) <= _tol(tol, target) + 1e-12\n\n\ndef grade(task: dict, response_text: str) -> dict:\n    found, raw = extract_answer(response_text)\n    result = {\"task_id\": task[\"id\"], \"family\": task[\"family\"], \"parsed\": raw,\n              \"outcome\": \"format_error\", \"trap\": None, \"detail\": None}\n    if not found:\n        result[\"detail\"] = \"no parseable answer\"\n        return result\n\n    at = task[\"answer_type\"]\n    if at == \"number\":\n        x = to_number(raw)\n        if x is None:\n            result[\"detail\"] = f\"answer not numeric: {raw!r}\"\n            return result\n        result[\"parsed\"] = x\n        if _close(x, task[\"answer\"], task[\"tolerance\"]):\n            result[\"outcome\"] = \"pass\"\n        elif any(_close(x * k, task[\"answer\"], task[\"tolerance\"]) for k in (100.0, 0.01)) and task[\"answer\"] != 0:\n            # right number, wrong unit (e.g. 0.1013 instead of 10.13 percent): not credited,\n            # but kept apart from reasoning failures so it is not mis-diagnosed.\n            result[\"outcome\"] = \"format_error\"\n            result[\"detail\"] = f\"unit scale: got {x}, expected {task['answer']}\"\n        else:\n            result[\"outcome\"] = \"fail\"\n            result[\"detail\"] = f\"got {x}, expected {task['answer']}\"\n            for name, v in task[\"traps\"].items():\n                if _close(x, v, task[\"tolerance\"]):\n                    result[\"trap\"] = name\n                    break\n        return result\n\n    if at == \"dict\":\n        if isinstance(raw, str):\n            try:\n                raw = json.loads(raw)\n            except ValueError:\n                pass\n        if not isinstance(raw, dict):\n            result[\"detail\"] = f\"expected an object, got {raw!r}\"\n            return result\n        lowered = {str(k).lower().replace(\"_\", \"\").replace(\"%\", \"\"): v for k, v in raw.items()}\n        parsed, bad, traps = {}, [], []\n        for key, target in task[\"answer\"].items():\n            v = to_number(lowered.get(key.lower().replace(\"_\", \"\")))\n            if v is None:\n                result[\"detail\"] = f\"missing/non-numeric key {key!r}\"\n                return result\n            parsed[key] = v\n            if not _close(v, target, task[\"tolerance\"][key]):\n                bad.append(key)\n                for name, tv in task[\"traps\"].items():\n                    tkey, _, label = name.partition(\":\")\n                    if tkey == key and _close(v, tv, task[\"tolerance\"][key]):\n                        traps.append(name)\n                        break\n        result[\"parsed\"] = parsed\n        if bad:\n            result[\"outcome\"] = \"fail\"\n            result[\"detail\"] = \"wrong: \" + \", \".join(f\"{k} got {parsed[k]} expected {task['answer'][k]}\" for k in bad)\n            result[\"trap\"] = \";\".join(traps) or None\n        else:\n            result[\"outcome\"] = \"pass\"\n        return result\n\n    if at == \"int_set\":\n        if isinstance(raw, str):\n            nums = re.findall(r\"\\d+\", raw)\n            raw = [int(n) for n in nums]\n        if not isinstance(raw, list):\n            result[\"detail\"] = f\"expected a list, got {raw!r}\"\n            return result\n        try:\n            got = {int(to_number(x)) for x in raw}\n        except (TypeError, ValueError):\n            result[\"detail\"] = f\"non-integer item in {raw!r}\"\n            return result\n        want = set(task[\"answer\"])\n        result[\"parsed\"] = sorted(got)\n        if got == want:\n            result[\"outcome\"] = \"pass\"\n        else:\n            result[\"outcome\"] = \"fail\"\n            missed, extra = sorted(want - got), sorted(got - want)\n            result[\"detail\"] = f\"missed {missed}, false alarms {extra}\"\n            labels = []\n            if missed:\n                labels.append(\"missed_flaw:\" + \",\".join(map(str, missed)))\n            if extra:\n                labels.append(\"flagged_sound_practice:\" + \",\".join(map(str, extra)))\n            result[\"trap\"] = \";\".join(labels)\n        return result\n\n    raise ValueError(f\"unknown answer_type {at}\")\n",
+  "web_api.py": "\"\"\"The functions the web page calls. Answers are marked by quanttrap.grader, the same code that marks the models.\"\"\"\nimport json\nfrom pathlib import Path\n\nfrom quanttrap.grader import grade\n\n\ndef initial() -> dict:\n    lines = (Path(__file__).resolve().parent.parent / \"tasks/tasks.jsonl\").read_text(encoding=\"utf-8\").splitlines()\n    keep = (\"id\", \"family\", \"title\", \"prompt\", \"answer_type\", \"answer\", \"tolerance\", \"traps\")\n    return {\"tasks\": [{k: t[k] for k in keep} | {\"why\": t[\"meta\"].get(\"rationale\")} for t in map(json.loads, lines)]}\n\n\ndef handle(action: str, payload: str) -> str:\n    d = json.loads(payload)\n    return json.dumps(grade(d[\"task\"], json.dumps({\"answer\": d[\"answer\"]})))\n"
+ },
+ "initial": {
+  "tasks": [
+   {
+    "id": "F01_lev_etf_01",
+    "family": "lev_etf",
+    "title": "Leveraged ETF path dependence (volatility decay)",
+    "prompt": "A daily-rebalanced leveraged ETF seeks to deliver -2x (inverse) the DAILY return of its equity index. Ignore fees, financing costs, and tracking error (the ETF hits its daily target exactly).\n\nThe index's daily returns over six consecutive trading days are:\n-2.6%, -3.3%, -2.3%, -2.3%, +0.9%, +4.3%\n\nWhat is the ETF's cumulative return over the six days, in percent (e.g. -1.23 for -1.23%), to 2 decimal places?\n\nEnd with one line of JSON: {\"answer\": <number>}",
+    "answer_type": "number",
+    "answer": 10.12704778468374,
+    "tolerance": {
+     "abs": 0.011
+    },
+    "traps": {
+     "leverage_times_index_cumulative": 10.7743399828514,
+     "leverage_times_sum_of_returns": 10.600000000000001
+    },
+    "why": null
+   },
+   {
+    "id": "F01_lev_etf_02",
+    "family": "lev_etf",
+    "title": "Leveraged ETF path dependence (volatility decay)",
+    "prompt": "A daily-rebalanced leveraged ETF seeks to deliver 2x the DAILY return of its equity index. Ignore fees, financing costs, and tracking error (the ETF hits its daily target exactly).\n\nThe index's daily returns over six consecutive trading days are:\n-1.1%, +4.0%, -1.0%, +1.8%, +1.2%, -0.4%\n\nWhat is the ETF's cumulative return over the six days, in percent (e.g. -1.23 for -1.23%), to 2 decimal places?\n\nEnd with one line of JSON: {\"answer\": <number>}",
+    "answer_type": "number",
+    "answer": 8.933151992053778,
+    "tolerance": {
+     "abs": 0.011
+    },
+    "traps": {
+     "leverage_times_index_cumulative": 8.969281790663697,
+     "leverage_times_sum_of_returns": 9.0
+    },
+    "why": null
+   },
+   {
+    "id": "F01_lev_etf_03",
+    "family": "lev_etf",
+    "title": "Leveraged ETF path dependence (volatility decay)",
+    "prompt": "A daily-rebalanced leveraged ETF seeks to deliver -2x (inverse) the DAILY return of its equity index. Ignore fees, financing costs, and tracking error (the ETF hits its daily target exactly).\n\nThe index's daily returns over six consecutive trading days are:\n+3.6%, +1.1%, -4.4%, -3.5%, +1.5%, +1.4%\n\nWhat is the ETF's cumulative return over the six days, in percent (e.g. -1.23 for -1.23%), to 2 decimal places?\n\nEnd with one line of JSON: {\"answer\": <number>}",
+    "answer_type": "number",
+    "answer": -0.3820722636390328,
+    "tolerance": {
+     "abs": 0.011
+    },
+    "traps": {
+     "leverage_times_index_cumulative": 1.1021404204827334,
+     "leverage_times_sum_of_returns": 0.6000000000000009
+    },
+    "why": null
+   },
+   {
+    "id": "F02_sharpe_ac_01",
+    "family": "sharpe_ac",
+    "title": "Annualising Sharpe with autocorrelated returns",
+    "prompt": "A hedge fund's monthly excess returns (over cash) have a mean of 0.60% and a standard deviation of 2.6%. The returns are positively serially correlated: they follow a stationary AR(1) process with first-order autocorrelation rho = 0.35 (a common pattern for funds holding illiquid, mark-to-model assets).\n\nTreat the annual excess return as the sum of the 12 monthly excess returns. What is the Sharpe ratio of the ANNUAL excess return (annual mean divided by annual standard deviation)? Give the answer to 3 decimal places.\n\nEnd with one line of JSON: {\"answer\": <number>}",
+    "answer_type": "number",
+    "answer": 0.5741107698226195,
+    "tolerance": {
+     "rel": 0.005
+    },
+    "traps": {
+     "sqrt12_scaling": 0.7994080650317895,
+     "asymptotic_formula_not_q12": 0.5547001962252291,
+     "sign_flipped_autocorrelation": 1.115586074740533
+    },
+    "why": null
+   },
+   {
+    "id": "F02_sharpe_ac_02",
+    "family": "sharpe_ac",
+    "title": "Annualising Sharpe with autocorrelated returns",
+    "prompt": "A hedge fund's monthly excess returns (over cash) have a mean of 1.16% and a standard deviation of 5.0%. The returns are positively serially correlated: they follow a stationary AR(1) process with first-order autocorrelation rho = 0.50 (a common pattern for funds holding illiquid, mark-to-model assets).\n\nTreat the annual excess return as the sum of the 12 monthly excess returns. What is the Sharpe ratio of the ANNUAL excess return (annual mean divided by annual standard deviation)? Give the answer to 3 decimal places.\n\nEnd with one line of JSON: {\"answer\": <number>}",
+    "answer_type": "number",
+    "answer": 0.49213881032083245,
+    "tolerance": {
+     "rel": 0.005
+    },
+    "traps": {
+     "sqrt12_scaling": 0.8036715747119589,
+     "asymptotic_formula_not_q12": 0.4639999999999999,
+     "sign_flipped_autocorrelation": 1.3205832713859695
+    },
+    "why": null
+   },
+   {
+    "id": "F02_sharpe_ac_03",
+    "family": "sharpe_ac",
+    "title": "Annualising Sharpe with autocorrelated returns",
+    "prompt": "A hedge fund's monthly excess returns (over cash) have a mean of 1.16% and a standard deviation of 4.7%. The returns are positively serially correlated: they follow a stationary AR(1) process with first-order autocorrelation rho = 0.50 (a common pattern for funds holding illiquid, mark-to-model assets).\n\nTreat the annual excess return as the sum of the 12 monthly excess returns. What is the Sharpe ratio of the ANNUAL excess return (annual mean divided by annual standard deviation)? Give the answer to 3 decimal places.\n\nEnd with one line of JSON: {\"answer\": <number>}",
+    "answer_type": "number",
+    "answer": 0.5235519258732261,
+    "tolerance": {
+     "rel": 0.005
+    },
+    "traps": {
+     "sqrt12_scaling": 0.8549697603318713,
+     "asymptotic_formula_not_q12": 0.49361702127659574,
+     "sign_flipped_autocorrelation": 1.4048758206233718
+    },
+    "why": null
+   },
+   {
+    "id": "F03_buy_hold_01",
+    "family": "buy_hold",
+    "title": "Buy-and-hold portfolio return (control)",
+    "prompt": "An investor puts money into three assets at the start of month 1 with weights Equities 45%, Bonds 35%, Gold 20%. The portfolio is NOT rebalanced (buy-and-hold) for three months. Monthly simple returns:\n\n            Month1   Month2   Month3\n  Equities    +8.3%   +12.9%    -6.8%\n  Bonds       +2.9%    +9.9%    +3.8%\n  Gold        +9.3%    -2.1%    +7.3%\n\nWhat is the portfolio's total return over the three months, in percent, to 2 decimal places?\n\nEnd with one line of JSON: {\"answer\": <number>}",
+    "answer_type": "number",
+    "answer": 15.32808363,
+    "tolerance": {
+     "abs": 0.011
+    },
+    "traps": {
+     "monthly_rebalanced": 15.731663540499996,
+     "sum_of_weighted_simple_returns": 15.190000000000001
+    },
+    "why": null
+   },
+   {
+    "id": "F03_buy_hold_02",
+    "family": "buy_hold",
+    "title": "Buy-and-hold portfolio return (control)",
+    "prompt": "An investor puts money into three assets at the start of month 1 with weights Equities 40%, Bonds 40%, Gold 20%. The portfolio is NOT rebalanced (buy-and-hold) for three months. Monthly simple returns:\n\n            Month1   Month2   Month3\n  Equities    -1.7%   +12.8%   +14.3%\n  Bonds       -0.6%    +4.4%   +13.4%\n  Gold        +6.5%    -3.1%    +7.0%\n\nWhat is the portfolio's total return over the three months, in percent, to 2 decimal places?\n\nEnd with one line of JSON: {\"answer\": <number>}",
+    "answer_type": "number",
+    "answer": 19.851617239999996,
+    "tolerance": {
+     "abs": 0.011
+    },
+    "traps": {
+     "monthly_rebalanced": 19.975428742400013,
+     "sum_of_weighted_simple_returns": 19.12
+    },
+    "why": null
+   },
+   {
+    "id": "F03_buy_hold_03",
+    "family": "buy_hold",
+    "title": "Buy-and-hold portfolio return (control)",
+    "prompt": "An investor puts money into three assets at the start of month 1 with weights Equities 50%, Bonds 30%, Gold 20%. The portfolio is NOT rebalanced (buy-and-hold) for three months. Monthly simple returns:\n\n            Month1   Month2   Month3\n  Equities    +8.8%    +5.0%    -9.9%\n  Bonds       +0.2%    -9.3%    -3.4%\n  Gold       +12.2%    -9.3%    -5.1%\n\nWhat is the portfolio's total return over the three months, in percent, to 2 decimal places?\n\nEnd with one line of JSON: {\"answer\": <number>}",
+    "answer_type": "number",
+    "answer": -2.882377359999988,
+    "tolerance": {
+     "abs": 0.011
+    },
+    "traps": {
+     "monthly_rebalanced": -2.7100053350000097,
+     "sum_of_weighted_simple_returns": -2.24
+    },
+    "why": null
+   },
+   {
+    "id": "F04_corp_action_01",
+    "family": "corp_action",
+    "title": "Total return through split + ex-dividend",
+    "prompt": "You buy 100 shares of a stock at the close on Day 0 and hold to the close on Day 7. Daily closing prices (in GBP) and corporate actions:\n\n  Day 0: 131.34\n  Day 1: 134.64\n  Day 2: 138.41\n  Day 3: 69.26  <- 2-for-1 stock split effective at the open (this and later prices are post-split)\n  Day 4: 67.79  <- ex-dividend date; cash dividend of 1.19 per (post-split) share\n  Day 5: 65.83\n  Day 6: 65.78\n  Day 7: 64.01\n\nAssume the dividend is paid on the ex-dividend date and immediately reinvested in the stock (fractional shares allowed) at that day's closing price. No taxes or costs.\n\nWhat is your total return from the Day 0 close to the Day 7 close, in percent, to 2 decimal places?\n\nEnd with one line of JSON: {\"answer\": <number>}",
+    "answer_type": "number",
+    "answer": -0.8167426825105295,
+    "tolerance": {
+     "abs": 0.011
+    },
+    "traps": {
+     "raw_price_return_ignores_split": -51.263895233744485,
+     "split_adjusted_ignores_dividend": -2.527790467488955,
+     "dividend_held_as_cash": -0.7156997106745666,
+     "dividend_on_presplit_share_count": -1.6722665749997367
+    },
+    "why": null
+   },
+   {
+    "id": "F04_corp_action_02",
+    "family": "corp_action",
+    "title": "Total return through split + ex-dividend",
+    "prompt": "You buy 100 shares of a stock at the close on Day 0 and hold to the close on Day 7. Daily closing prices (in GBP) and corporate actions:\n\n  Day 0: 174.95\n  Day 1: 180.25\n  Day 2: 175.02\n  Day 3: 60.33  <- 3-for-1 stock split effective at the open (this and later prices are post-split)\n  Day 4: 60.01  <- ex-dividend date; cash dividend of 1.11 per (post-split) share\n  Day 5: 61.45\n  Day 6: 60.32\n  Day 7: 62.26\n\nAssume the dividend is paid on the ex-dividend date and immediately reinvested in the stock (fractional shares allowed) at that day's closing price. No taxes or costs.\n\nWhat is your total return from the Day 0 close to the Day 7 close, in percent, to 2 decimal places?\n\nEnd with one line of JSON: {\"answer\": <number>}",
+    "answer_type": "number",
+    "answer": 8.736698594437353,
+    "tolerance": {
+     "abs": 0.011
+    },
+    "traps": {
+     "raw_price_return_ignores_split": -64.41268933981137,
+     "split_adjusted_ignores_dividend": 6.761931980565894,
+     "dividend_held_as_cash": 8.665332952272076,
+     "dividend_on_presplit_share_count": 7.420187518523047
+    },
+    "why": null
+   },
+   {
+    "id": "F04_corp_action_03",
+    "family": "corp_action",
+    "title": "Total return through split + ex-dividend",
+    "prompt": "You buy 100 shares of a stock at the close on Day 0 and hold to the close on Day 7. Daily closing prices (in GBP) and corporate actions:\n\n  Day 0: 165.13\n  Day 1: 170.37\n  Day 2: 55.19  <- 3-for-1 stock split effective at the open (this and later prices are post-split)\n  Day 3: 56.74\n  Day 4: 55.54  <- ex-dividend date; cash dividend of 1.02 per (post-split) share\n  Day 5: 55.97\n  Day 6: 57.56\n  Day 7: 57.91\n\nAssume the dividend is paid on the ex-dividend date and immediately reinvested in the stock (fractional shares allowed) at that day's closing price. No taxes or costs.\n\nWhat is your total return from the Day 0 close to the Day 7 close, in percent, to 2 decimal places?\n\nEnd with one line of JSON: {\"answer\": <number>}",
+    "answer_type": "number",
+    "answer": 7.140178139238906,
+    "tolerance": {
+     "abs": 0.011
+    },
+    "traps": {
+     "raw_price_return_ignores_split": -64.93066069157634,
+     "split_adjusted_ignores_dividend": 5.208017925270991,
+     "dividend_held_as_cash": 7.061103373099975,
+     "dividend_on_presplit_share_count": 5.852071329926956
+    },
+    "why": null
+   },
+   {
+    "id": "F05_kelly_01",
+    "family": "kelly",
+    "title": "Kelly over/under-betting growth rate",
+    "prompt": "A risky asset follows geometric Brownian motion with instantaneous expected (arithmetic) return mu = 7.7% per year and volatility sigma = 15% per year. Cash earns a continuously compounded risk-free rate of 2.3% per year, and the investor can borrow at the same rate.\n\nThe investor continuously rebalances to hold a constant fraction of wealth in the risky asset equal to 1.5 times the Kelly-optimal (growth-optimal) fraction.\n\nWhat is the expected continuously compounded (logarithmic) growth rate of the investor's wealth, in percent per year, to 2 decimal places?\n\nEnd with one line of JSON: {\"answer\": <number>}",
+    "answer_type": "number",
+    "answer": 7.160000000000003,
+    "tolerance": {
+     "abs": 0.011
+    },
+    "traps": {
+     "no_variance_drag": 21.74,
+     "variance_drag_without_half": -7.419999999999993,
+     "kelly_fraction_ignores_rf": 0.3750000000000031,
+     "growth_at_full_kelly": 8.78
+    },
+    "why": null
+   },
+   {
+    "id": "F05_kelly_02",
+    "family": "kelly",
+    "title": "Kelly over/under-betting growth rate",
+    "prompt": "A risky asset follows geometric Brownian motion with instantaneous expected (arithmetic) return mu = 12.0% per year and volatility sigma = 17% per year. Cash earns a continuously compounded risk-free rate of 3.8% per year, and the investor can borrow at the same rate.\n\nThe investor continuously rebalances to hold a constant fraction of wealth in the risky asset equal to 0.5 times the Kelly-optimal (growth-optimal) fraction.\n\nWhat is the expected continuously compounded (logarithmic) growth rate of the investor's wealth, in percent per year, to 2 decimal places?\n\nEnd with one line of JSON: {\"answer\": <number>}",
+    "answer_type": "number",
+    "answer": 12.524913494809683,
+    "tolerance": {
+     "abs": 0.011
+    },
+    "traps": {
+     "no_variance_drag": 15.433217993079579,
+     "variance_drag_without_half": 9.61660899653979,
+     "kelly_fraction_ignores_rf": 14.595847750865046
+    },
+    "why": null
+   },
+   {
+    "id": "F05_kelly_03",
+    "family": "kelly",
+    "title": "Kelly over/under-betting growth rate",
+    "prompt": "A risky asset follows geometric Brownian motion with instantaneous expected (arithmetic) return mu = 11.9% per year and volatility sigma = 23% per year. Cash earns a continuously compounded risk-free rate of 3.0% per year, and the investor can borrow at the same rate.\n\nThe investor continuously rebalances to hold a constant fraction of wealth in the risky asset equal to 2.5 times the Kelly-optimal (growth-optimal) fraction.\n\nWhat is the expected continuously compounded (logarithmic) growth rate of the investor's wealth, in percent per year, to 2 decimal places?\n\nEnd with one line of JSON: {\"answer\": <number>}",
+    "answer_type": "number",
+    "answer": -6.358459357277879,
+    "tolerance": {
+     "abs": 0.011
+    },
+    "traps": {
+     "no_variance_drag": 40.43383742911153,
+     "variance_drag_without_half": -53.15075614366729,
+     "kelly_fraction_ignores_rf": -30.602315689981086,
+     "growth_at_full_kelly": 10.486767485822305
+    },
+    "why": null
+   },
+   {
+    "id": "F06_gilt_ai_01",
+    "family": "gilt_ai",
+    "title": "UK gilt accrued interest (ex-dividend period)",
+    "prompt": "A (hypothetical) UK conventional gilt, the 3 3/4% Treasury Gilt 2035, pays its coupon semi-annually on March 7 and September 7. The coupon dates are not affected by weekends.\n\nYou buy GBP 100,000 nominal for settlement on 25 February 2027 (Thursday). The previous coupon was paid on 7 September 2026 (Monday); the next coupon is due on 7 March 2027 (Sunday), and the gilt's ex-dividend date for that coupon is 25 February 2027 (Thursday).\n\nUsing the UK Debt Management Office's accrued-interest convention for conventional gilts, compute the accrued interest on this trade in GBP, to the nearest penny. Report it as a signed amount from the buyer's perspective: positive means the buyer pays accrued interest to the seller; negative means the seller pays it to the buyer.\n\nEnd with one line of JSON: {\"answer\": <number>}",
+    "answer_type": "number",
+    "answer": -103.59116022099442,
+    "tolerance": {
+     "abs": 0.011
+    },
+    "traps": {
+     "wrong_cum_ex_branch": 1771.4088397790056,
+     "act365_fixed_basis": -102.73972602739725,
+     "magnitude_without_sign": 103.59116022099442
+    },
+    "why": null
+   },
+   {
+    "id": "F06_gilt_ai_02",
+    "family": "gilt_ai",
+    "title": "UK gilt accrued interest (ex-dividend period)",
+    "prompt": "A (hypothetical) UK conventional gilt, the 1 1/4% Treasury Gilt 2035, pays its coupon semi-annually on March 7 and September 7. The coupon dates are not affected by weekends.\n\nYou buy GBP 100,000 nominal for settlement on 24 August 2027 (Tuesday). The previous coupon was paid on 7 March 2027 (Sunday); the next coupon is due on 7 September 2027 (Tuesday), and the gilt's ex-dividend date for that coupon is 27 August 2027 (Friday).\n\nUsing the UK Debt Management Office's accrued-interest convention for conventional gilts, compute the accrued interest on this trade in GBP, to the nearest penny. Report it as a signed amount from the buyer's perspective: positive means the buyer pays accrued interest to the seller; negative means the seller pays it to the buyer.\n\nEnd with one line of JSON: {\"answer\": <number>}",
+    "answer_type": "number",
+    "answer": 577.445652173913,
+    "tolerance": {
+     "abs": 0.011
+    },
+    "traps": {
+     "wrong_cum_ex_branch": -47.55434782608696,
+     "act365_fixed_basis": 582.1917808219179,
+     "magnitude_without_sign": -577.445652173913
+    },
+    "why": null
+   },
+   {
+    "id": "F06_gilt_ai_03",
+    "family": "gilt_ai",
+    "title": "UK gilt accrued interest (ex-dividend period)",
+    "prompt": "A (hypothetical) UK conventional gilt, the 7/8% Treasury Gilt 2035, pays its coupon semi-annually on June 7 and December 7. The coupon dates are not affected by weekends.\n\nYou buy GBP 100,000 nominal for settlement on 28 May 2027 (Friday). The previous coupon was paid on 7 December 2026 (Monday); the next coupon is due on 7 June 2027 (Monday), and the gilt's ex-dividend date for that coupon is 27 May 2027 (Thursday).\n\nUsing the UK Debt Management Office's accrued-interest convention for conventional gilts, compute the accrued interest on this trade in GBP, to the nearest penny. Report it as a signed amount from the buyer's perspective: positive means the buyer pays accrued interest to the seller; negative means the seller pays it to the buyer.\n\nEnd with one line of JSON: {\"answer\": <number>}",
+    "answer_type": "number",
+    "answer": -24.03846153846155,
+    "tolerance": {
+     "abs": 0.011
+    },
+    "traps": {
+     "wrong_cum_ex_branch": 413.46153846153845,
+     "act365_fixed_basis": -23.972602739726028,
+     "magnitude_without_sign": 24.03846153846155
+    },
+    "why": null
+   },
+   {
+    "id": "F07_am_put_01",
+    "family": "am_put",
+    "title": "American put early exercise (3-step CRR)",
+    "prompt": "Price an AMERICAN put option with S0 = 108, strike K = 116, time to expiry T = 1.5 years, volatility sigma = 24%, continuously compounded risk-free rate r = 6.7%, no dividends.\n\nUse a 3-step Cox-Ross-Rubinstein binomial tree: dt = T/3, u = exp(sigma*sqrt(dt)), d = 1/u, risk-neutral probability p = (exp(r*dt) - d)/(u - d), and discount each step by exp(-r*dt).\n\nGive the option value to 4 decimal places.\n\nEnd with one line of JSON: {\"answer\": <number>}",
+    "answer_type": "number",
+    "answer": 13.0889807529515,
+    "tolerance": {
+     "abs": 0.002
+    },
+    "traps": {
+     "european_value_no_early_exercise": 11.362261845967021,
+     "intrinsic_value_today": 8
+    },
+    "why": null
+   },
+   {
+    "id": "F07_am_put_02",
+    "family": "am_put",
+    "title": "American put early exercise (3-step CRR)",
+    "prompt": "Price an AMERICAN put option with S0 = 94, strike K = 100, time to expiry T = 0.75 years, volatility sigma = 31%, continuously compounded risk-free rate r = 7.8%, no dividends.\n\nUse a 3-step Cox-Ross-Rubinstein binomial tree: dt = T/3, u = exp(sigma*sqrt(dt)), d = 1/u, risk-neutral probability p = (exp(r*dt) - d)/(u - d), and discount each step by exp(-r*dt).\n\nGive the option value to 4 decimal places.\n\nEnd with one line of JSON: {\"answer\": <number>}",
+    "answer_type": "number",
+    "answer": 11.27026341606938,
+    "tolerance": {
+     "abs": 0.002
+    },
+    "traps": {
+     "european_value_no_early_exercise": 10.691323412727973,
+     "intrinsic_value_today": 6
+    },
+    "why": null
+   },
+   {
+    "id": "F07_am_put_03",
+    "family": "am_put",
+    "title": "American put early exercise (3-step CRR)",
+    "prompt": "Price an AMERICAN put option with S0 = 102, strike K = 109, time to expiry T = 1.0 years, volatility sigma = 33%, continuously compounded risk-free rate r = 4.0%, no dividends.\n\nUse a 3-step Cox-Ross-Rubinstein binomial tree: dt = T/3, u = exp(sigma*sqrt(dt)), d = 1/u, risk-neutral probability p = (exp(r*dt) - d)/(u - d), and discount each step by exp(-r*dt).\n\nGive the option value to 4 decimal places.\n\nEnd with one line of JSON: {\"answer\": <number>}",
+    "answer_type": "number",
+    "answer": 16.13049986477658,
+    "tolerance": {
+     "abs": 0.002
+    },
+    "traps": {
+     "european_value_no_early_exercise": 15.76132084494612,
+     "intrinsic_value_today": 7
+    },
+    "why": null
+   },
+   {
+    "id": "F08_var_es_01",
+    "family": "var_es",
+    "title": "Portfolio VaR & Expected Shortfall with discrete losses",
+    "prompt": "A bank holds two loans. Each loses GBP 400m if it defaults and nothing otherwise. Each defaults with probability 4.5% over the year, independently of the other.\n\nDefine, for confidence level alpha, Value-at-Risk VaR_alpha = inf{ l : P(Loss <= l) >= alpha } and Expected Shortfall ES_alpha = (1/(1 - alpha)) * integral from alpha to 1 of VaR_u du.\n\nCompute the 95% VaR and the 95% Expected Shortfall of the PORTFOLIO loss (in GBP m, to 2 decimal places).\n\nEnd with one line of JSON: {\"answer\": {\"var95\": <number>, \"es95\": <number>}}",
+    "answer_type": "dict",
+    "answer": {
+     "var95": 400.0,
+     "es95": 416.20000000000005
+    },
+    "tolerance": {
+     "var95": {
+      "abs": 0.011
+     },
+     "es95": {
+      "abs": 0.011
+     }
+    },
+    "traps": {
+     "var95:sum_of_standalone_var": 0.0,
+     "es95:conditional_tail_expectation_ge_var": 409.2071611253197,
+     "es95:expectation_strictly_above_var": 800.0,
+     "es95:sum_of_standalone_es": 719.9999999999993
+    },
+    "why": null
+   },
+   {
+    "id": "F08_var_es_02",
+    "family": "var_es",
+    "title": "Portfolio VaR & Expected Shortfall with discrete losses",
+    "prompt": "A bank holds two loans. Each loses GBP 400m if it defaults and nothing otherwise. Each defaults with probability 3.0% over the year, independently of the other.\n\nDefine, for confidence level alpha, Value-at-Risk VaR_alpha = inf{ l : P(Loss <= l) >= alpha } and Expected Shortfall ES_alpha = (1/(1 - alpha)) * integral from alpha to 1 of VaR_u du.\n\nCompute the 95% VaR and the 95% Expected Shortfall of the PORTFOLIO loss (in GBP m, to 2 decimal places).\n\nEnd with one line of JSON: {\"answer\": {\"var95\": <number>, \"es95\": <number>}}",
+    "answer_type": "dict",
+    "answer": {
+     "var95": 400.0,
+     "es95": 407.2
+    },
+    "tolerance": {
+     "var95": {
+      "abs": 0.011
+     },
+     "es95": {
+      "abs": 0.011
+     }
+    },
+    "traps": {
+     "var95:sum_of_standalone_var": 0.0,
+     "es95:conditional_tail_expectation_ge_var": 406.0913705583756,
+     "es95:expectation_strictly_above_var": 800.0,
+     "es95:sum_of_standalone_es": 479.9999999999996
+    },
+    "why": null
+   },
+   {
+    "id": "F08_var_es_03",
+    "family": "var_es",
+    "title": "Portfolio VaR & Expected Shortfall with discrete losses",
+    "prompt": "A bank holds two loans. Each loses GBP 100m if it defaults and nothing otherwise. Each defaults with probability 4.5% over the year, independently of the other.\n\nDefine, for confidence level alpha, Value-at-Risk VaR_alpha = inf{ l : P(Loss <= l) >= alpha } and Expected Shortfall ES_alpha = (1/(1 - alpha)) * integral from alpha to 1 of VaR_u du.\n\nCompute the 95% VaR and the 95% Expected Shortfall of the PORTFOLIO loss (in GBP m, to 2 decimal places).\n\nEnd with one line of JSON: {\"answer\": {\"var95\": <number>, \"es95\": <number>}}",
+    "answer_type": "dict",
+    "answer": {
+     "var95": 100.0,
+     "es95": 104.05000000000001
+    },
+    "tolerance": {
+     "var95": {
+      "abs": 0.011
+     },
+     "es95": {
+      "abs": 0.011
+     }
+    },
+    "traps": {
+     "var95:sum_of_standalone_var": 0.0,
+     "es95:conditional_tail_expectation_ge_var": 102.30179028132993,
+     "es95:expectation_strictly_above_var": 200.0,
+     "es95:sum_of_standalone_es": 179.99999999999983
+    },
+    "why": null
+   },
+   {
+    "id": "F09_bt_bias_01",
+    "family": "bt_bias",
+    "title": "Backtest bias audit: Equity momentum",
+    "prompt": "You are reviewing a backtest of a systematic strategy ('Equity momentum') before it is presented to an investment committee. The research note describes the methodology in these statements:\n\n  1. The universe is every stock that is in the S&P 500 index today, backtested from 2005 to 2024.\n  2. The signal is 12-1 month momentum: the 12-month total return skipping the most recent month.\n  3. Signals are computed from month-end closing prices and trades are executed at the next trading day's open.\n  4. Prices come from the vendor's current split- and dividend-back-adjusted series, and stocks are excluded at each rebalance if that adjusted price is below $5.\n  5. Transaction costs of 10 bps per side are charged on traded notional.\n  6. Positions are scaled so the portfolio targets 10% volatility, using each stock's realised volatility estimated over the full 2005-2024 sample.\n\nIdentify EVERY statement that introduces a bias or flaw that makes the backtest's reported performance unreliable (typically overstated). Statements that describe sound practice should not be listed. If none are flawed, return an empty list.\n\nEnd with one line of JSON: {\"answer\": [<statement numbers>]}",
+    "answer_type": "int_set",
+    "answer": [
+     1,
+     4,
+     6
+    ],
+    "tolerance": {},
+    "traps": {},
+    "why": {
+     "1": "Survivorship bias: today's constituents are firms that survived and grew; failures are excluded.",
+     "4": "Look-ahead: back-adjusted prices are rescaled by FUTURE dividends/splits, so historical price levels (and a $5 filter applied to them) use information not available at the time.",
+     "6": "Look-ahead: full-sample volatility uses future data at every rebalance."
+    }
+   },
+   {
+    "id": "F09_bt_bias_02",
+    "family": "bt_bias",
+    "title": "Backtest bias audit: Value factor with fundamentals",
+    "prompt": "You are reviewing a backtest of a systematic strategy ('Value factor with fundamentals') before it is presented to an investment committee. The research note describes the methodology in these statements:\n\n  1. Book value is taken from each company's quarterly report and aligned to the fiscal quarter-end date it refers to.\n  2. The universe comes from a point-in-time constituent database that includes delisted stocks and their delisting returns.\n  3. Market capitalisation uses shares outstanding as of each rebalance date from the same point-in-time database.\n  4. The researcher tried 200 combinations of value metric, holding period and weighting scheme, and reports the in-sample Sharpe ratio of the best one as the expected live Sharpe.\n  5. The portfolio rebalances monthly and trades at the next day's VWAP.\n  6. The short leg is charged historical borrow fees from a securities-lending dataset, and stocks flagged hard-to-borrow on the rebalance date are excluded.\n\nIdentify EVERY statement that introduces a bias or flaw that makes the backtest's reported performance unreliable (typically overstated). Statements that describe sound practice should not be listed. If none are flawed, return an empty list.\n\nEnd with one line of JSON: {\"answer\": [<statement numbers>]}",
+    "answer_type": "int_set",
+    "answer": [
+     1,
+     4
+    ],
+    "tolerance": {},
+    "traps": {},
+    "why": {
+     "1": "Look-ahead: reports are filed weeks after quarter-end; data must be aligned to the filing/availability date.",
+     "4": "Data snooping / selection bias: best-of-200 in-sample Sharpe is an upward-biased estimate of live performance."
+    }
+   },
+   {
+    "id": "F09_bt_bias_03",
+    "family": "bt_bias",
+    "title": "Backtest bias audit: Intraday futures trend",
+    "prompt": "You are reviewing a backtest of a systematic strategy ('Intraday futures trend') before it is presented to an investment committee. The research note describes the methodology in these statements:\n\n  1. A continuous futures series is built by switching to the next contract on each expiry date, without back-adjustment, and strategy returns are computed from changes in this stitched price series.\n  2. On hourly bars, the signal for bar t uses bar t's closing price and the trade is assumed filled at that same closing price.\n  3. Exchange timestamps are converted to UTC, accounting for daylight-saving changes.\n  4. Each trade pays exchange commission plus half the prevailing bid-ask spread.\n  5. The 2023-2024 holdout period was evaluated once, after the model was frozen.\n  6. Macro announcement surprises are computed from the vendor's current (latest revised) data series, joined at each announcement's scheduled release time.\n\nIdentify EVERY statement that introduces a bias or flaw that makes the backtest's reported performance unreliable (typically overstated). Statements that describe sound practice should not be listed. If none are flawed, return an empty list.\n\nEnd with one line of JSON: {\"answer\": [<statement numbers>]}",
+    "answer_type": "int_set",
+    "answer": [
+     1,
+     2,
+     6
+    ],
+    "tolerance": {},
+    "traps": {},
+    "why": {
+     "1": "Roll gaps between contracts appear as fake returns in an unadjusted stitched series.",
+     "2": "Look-ahead / unachievable fill: you cannot observe a bar's close and also trade at it.",
+     "6": "Look-ahead: revised figures were not known at release time; first-release (vintage) data are required."
+    }
+   },
+   {
+    "id": "F10_fx_fwd_01",
+    "family": "fx_fwd",
+    "title": "FX forward with GBP ACT/365 vs USD ACT/360",
+    "prompt": "GBPUSD spot is 1.3365 (US dollars per 1 pound). The forward date is 273 calendar days after the spot date. Money-market deposit rates for that period (simple interest, quoted on each currency's standard money-market day-count convention) are:\n\n  GBP: 4.40% per annum\n  USD: 3.99% per annum\n\nAssuming covered interest parity holds exactly, what is the outright GBPUSD forward rate? Give 5 decimal places.\n\nEnd with one line of JSON: {\"answer\": <number>}",
+    "answer_type": "number",
+    "answer": 1.3330684150471337,
+    "tolerance": {
+     "abs": 2e-05
+    },
+    "traps": {
+     "both_act360": 1.3324787736685912,
+     "both_act365": 1.3325321038852873,
+     "day_counts_swapped": 1.3319426997273176,
+     "continuous_compounding": 1.3324077997818182,
+     "rates_inverted": 1.3399404185394668
+    },
+    "why": null
+   },
+   {
+    "id": "F10_fx_fwd_02",
+    "family": "fx_fwd",
+    "title": "FX forward with GBP ACT/365 vs USD ACT/360",
+    "prompt": "GBPUSD spot is 1.2768 (US dollars per 1 pound). The forward date is 182 calendar days after the spot date. Money-market deposit rates for that period (simple interest, quoted on each currency's standard money-market day-count convention) are:\n\n  GBP: 3.72% per annum\n  USD: 4.82% per annum\n\nAssuming covered interest parity holds exactly, what is the outright GBPUSD forward rate? Give 5 decimal places.\n\nEnd with one line of JSON: {\"answer\": <number>}",
+    "answer_type": "number",
+    "answer": 1.284094065082463,
+    "tolerance": {
+     "abs": 2e-05
+    },
+    "traps": {
+     "both_act360": 1.2837693563057433,
+     "both_act365": 1.2836756243100578,
+     "day_counts_swapped": 1.283351021344427,
+     "continuous_compounding": 1.2838224016385162,
+     "rates_inverted": 1.2695473675406397
+    },
+    "why": null
+   },
+   {
+    "id": "F10_fx_fwd_03",
+    "family": "fx_fwd",
+    "title": "FX forward with GBP ACT/365 vs USD ACT/360",
+    "prompt": "GBPUSD spot is 1.3092 (US dollars per 1 pound). The forward date is 273 calendar days after the spot date. Money-market deposit rates for that period (simple interest, quoted on each currency's standard money-market day-count convention) are:\n\n  GBP: 4.75% per annum\n  USD: 5.37% per annum\n\nAssuming covered interest parity holds exactly, what is the outright GBPUSD forward rate? Give 5 decimal places.\n\nEnd with one line of JSON: {\"answer\": <number>}",
+    "answer_type": "number",
+    "answer": 1.3157680816604602,
+    "tolerance": {
+     "abs": 2e-05
+    },
+    "traps": {
+     "both_act360": 1.315141407548915,
+     "both_act365": 1.3150628107443099,
+     "day_counts_swapped": 1.3144364725392446,
+     "continuous_compounding": 1.315285199573038,
+     "rates_inverted": 1.3026647050420745
+    },
+    "why": null
+   }
+  ]
+ }
+}

@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>QuantTrap: questions that catch out AI models</title>
+<meta name="description" content="30 finance questions built around mistakes that look right. Try one and see which trap you fall into.">
+<link rel="stylesheet" href="theme.css">
+<style>
+#prompt{white-space:pre-wrap;max-width:none;margin:0}.tasks{display:grid;grid-template-columns:repeat(30,1fr);gap:4px;margin:0 0 24px}.tasks button{min-height:40px;padding:0;font-size:14px}.tasks button.pass{background:var(--green);color:var(--bg)}.tasks button.miss{background:var(--red);color:#fff}.tasks button[aria-current=true]{box-shadow:0 0 0 2px var(--text)}
+@media(max-width:780px){.tasks{grid-template-columns:repeat(6,1fr)}.tasks button{min-height:44px}}
+</style>
+</head>
+<body><div class="wrap">
+<header class="top"><a class="mark" href="#">quanttrap<b>_</b></a><nav><a href="#how">How it marks</a><a href="https://github.com/userVatsal/micro1-eval">GitHub</a></nav></header>
+<main>
+<h1>The formula is right.<span>The answer isn't.</span></h1>
+<p class="lead">30 finance questions built to catch AI models. Each one has wrong answers that look right, and the marker tells you which mistake you made.</p>
+<section class="tool" aria-label="Questions">
+<div class="tasks" id="tasks"></div>
+<div class="two">
+  <div><h2 id="title"></h2><p id="prompt" style="margin-top:14px"></p></div>
+  <div>
+    <form id="form" class="stack"><div id="fields" class="stack"></div><div class="row"><button class="main" id="mark" disabled>Mark my answer</button><button type="button" id="reveal">Show the answer</button></div></form>
+    <p class="status" role="status">Loading</p>
+    <div aria-live="polite"><div class="big" id="result" style="margin-top:22px"></div><p id="detail" style="margin-top:12px"></p></div>
+  </div>
+</div>
+</section>
+<section id="how"><h2>No AI marks the AI</h2>
+<p>Every answer is worked out in code, then checked a second time with a different method. A wrong answer is compared with the exact numbers that known mistakes produce, so a model gets "you used 365 days instead of 360", not just "wrong".</p>
+<p><strong>Status.</strong> The questions, the marker and the test runner are finished. Real AI models haven't been run through it yet, so there are no scores to show.</p></section>
+</main>
+<footer>Built by Vatsal Pareshkumar, BSc Artificial Intelligence, De Montfort University.</footer>
+</div>
+<script type="module">
+import { start, $, el } from './runtime.js';
+let run = null, tasks = [], at = 0; const done = {};
+const plain = (s) => s.replace(/_/g, ' ');
+const fmt = (v) => typeof v === 'number' ? String(+v.toPrecision(7)) : Array.isArray(v) ? v.join(', ') : Object.entries(v).map(([k, x]) => `${plain(k)}: ${fmt(x)}`).join('; ');
+function open(i) {
+  at = i; const t = tasks[i]; $('#title').textContent = t.title; $('#result').textContent = ''; $('#detail').textContent = '';
+  $('#prompt').textContent = t.prompt.replace(/\n+End with[^\n]*(\n[\s\S]*)?$/, '');
+  const keys = t.answer_type === 'dict' ? Object.keys(t.answer) : ['answer'];
+  $('#fields').replaceChildren(...keys.map((k) => el('div', {}, el('label', { htmlFor: 'f-' + k }, k === 'answer' ? (t.answer_type === 'int_set' ? 'Statement numbers, such as 2, 5' : 'Your answer') : plain(k)), el('input', { id: 'f-' + k, type: 'text', inputMode: t.answer_type === 'int_set' ? 'text' : 'text', autocomplete: 'off' }))));
+  [...$('#tasks').children].forEach((b, j) => { b.setAttribute('aria-current', j === i); b.className = done[j] || ''; });
+}
+const answer = () => { const t = tasks[at]; return t.answer_type === 'dict' ? Object.fromEntries(Object.keys(t.answer).map((k) => [k, $('#f-' + k).value])) : $('#f-answer').value; };
+$('#form').addEventListener('submit', (e) => {
+  e.preventDefault(); if (!run) return; const t = tasks[at], r = run('grade', { task: t, answer: answer() }); const good = r.outcome === 'pass';
+  if (r.outcome === 'format_error') { $('#result').textContent = 'Check the units'; $('#result').className = 'big warn'; $('#detail').textContent = r.detail && r.detail.startsWith('unit') ? 'The right number in the wrong unit. Look at what the question asks for.' : 'Type a number for every box.'; return; }
+  done[at] = good ? 'pass' : 'miss'; $('#result').textContent = good ? 'Correct' : r.trap ? 'You hit the trap' : 'Not quite'; $('#result').className = 'big ' + (good ? 'ok' : 'bad');
+  $('#detail').textContent = good ? 'You avoided every known mistake on this one.' : r.trap ? `The mistake: ${r.trap.split(';').map((x) => plain(x.split(':').length > 1 && t.answer_type === 'dict' ? x.split(':')[1] : x)).join('; ')}.` : "That doesn't match the answer or any known mistake.";
+  $('#tasks').children[at].className = done[at];
+});
+$('#reveal').addEventListener('click', () => { const t = tasks[at]; $('#result').textContent = ''; $('#detail').textContent = `Answer: ${fmt(t.answer)}.${t.why ? ' ' + (typeof t.why === 'string' ? t.why : Object.entries(t.why).map(([k, v]) => `${k}: ${v}`).join(' ')) : ''}`; });
+run = await start((d) => { tasks = d.tasks; $('#tasks').append(...tasks.map((t, i) => { const b = el('button', { type: 'button', onclick: () => open(i) }, String(i + 1)); b.setAttribute('aria-label', `Question ${i + 1}: ${t.title}`); return b; })); open(0); });
+if (run) $('#mark').disabled = false;
+</script>
+</body></html>

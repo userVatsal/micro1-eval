@@ -18,11 +18,18 @@
 
 Getting these wrong produces a confident, precise and wrong number. In practice that means a mispriced trade, a wrong settlement amount or an overstated backtest.
 
-**Key finding:** _⟶ fill in after your run, e.g. "Across N models, accuracy ranged from X% to Y%. The most common failures were …"_ (the table in §6 is generated automatically by `python run_eval.py readme-results results/<run_id>`).
+**Status:** the 30 tasks, the grader and the runner are finished and tested. No real model has been run through it yet, so there are no scores here. `python run_eval.py run` produces them.
 
-## 2. Video walkthrough
+## 2. Try it in the browser
 
-**▶ Video:** _⟶ paste your public YouTube/Loom/Drive link here (≤5 min; check it opens in a private window)_
+![QuantTrap web page](docs/screenshot.png)
+
+The `web/` folder is a page where you answer the questions yourself and see which trap you hit. It runs this repo's own grader.
+
+```bash
+python -m http.server -d web 8000     # then open http://localhost:8000
+python web/build.py                   # rebuild after changing the grader or tasks
+```
 
 ## 3. Domain and expertise
 
@@ -96,7 +103,7 @@ python run_eval.py run --run-id 20261102-101500           # resume an interrupte
 python run_eval.py grade results/<run_id>                 # re-grade stored outputs, no API calls
 python run_eval.py readme-results results/<run_id>        # paste the results table into this README
 python run_eval.py package                                # build submission zip; refuses if it finds keys
-python -m pytest -q                                       # 50 tests: reference answers + grader
+python -m pytest -q                                       # 53 tests: reference answers, grader, web page
 python run_eval.py run --models mock:oracle mock:trap     # full pipeline offline with fake models
 ```
 
@@ -123,7 +130,7 @@ _No results yet. Run `python run_eval.py run`, then `python run_eval.py readme-r
 
 The grader doesn't stop at "wrong". Each numeric task carries the exact values produced by known mistakes (see §4), checked to be at least 2× the tolerance away from the correct answer and from each other. A wrong answer that matches one of them is labelled with that mistake. For the bias audit (F09), the diagnosis lists the flaws the model missed and the sound practices it wrongly flagged.
 
-_⟶ After your run, summarise the "Failure diagnosis" table from `summary.md` here. For example: which families fail most, which trap dominates, and whether failures are consistent across the 3 runs (systematic) or intermittent (noise). Quote one or two short model excerpts from `raw.jsonl`._
+There is no failure analysis yet, because no model run has been done.
 
 **Expert rationale for the judgment task (F09)** is stored with each task in `meta.rationale`. For example: back-adjusted prices are rescaled by *future* dividends and splits, so a $5 minimum-price filter applied to them uses information that wasn't available at the time.
 
