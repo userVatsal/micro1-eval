@@ -2,7 +2,9 @@
 
 **30 finance questions where the obvious answer is wrong, built to catch AI models.**
 
-![QuantTrap on a computer and a phone, shown as a yellow board game](docs/images/showcase.png)
+[![QuantTrap on a computer and a phone, shown as a yellow board game](docs/images/showcase.png)](https://quanttrap.vercel.app)
+
+**[Play QuantTrap live](https://quanttrap.vercel.app)**
 
 AI models can recite a formula. The harder part is knowing which market rule changes the number. UK money markets count 365 days in a year and US ones count 360. Get that wrong on a £100m trade and the mistake costs thousands.
 
