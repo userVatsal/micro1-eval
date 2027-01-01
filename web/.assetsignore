@@ -1,0 +1,7 @@
+# Cloudflare publishes only the files named here.
+/*
+!/index.html
+!/analytics.js
+!/questions.js
+!/style.css
+!/fonts
