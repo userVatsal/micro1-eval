@@ -38,7 +38,10 @@ const $ = (s) => document.querySelector(s);
 const el = (tag, props, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; };
 const done = {}; let at = 0;
 function finish(good, title, detail) {
+  if (!Object.keys(done).length) window.track?.('quiz_start');
   done[at] = good ? 'pass' : 'miss';
+  window.track?.(good ? 'answer_right' : 'answer_wrong', { content_type: 'question', content_id: `${at + 1} ${questions[at].title}` });
+  if (Object.keys(done).length === questions.length) window.track?.('quiz_complete', { value: Object.values(done).filter((x) => x === 'pass').length });
   $('#result').textContent = title; $('#result').className = good ? 'ok' : 'bad'; $('#detail').textContent = detail;
   $('#check').hidden = true; $('#next').hidden = false; for (const b of $('#choices').children) b.disabled = true; marks();
 }
@@ -76,6 +79,7 @@ $('#next').onclick = () => {
   else { let i = at; do i = (i + 1) % questions.length; while (done[i]); open(i); }
   $('#card').scrollIntoView();
 };
+$('details').addEventListener('toggle', (e) => { if (e.target.open) window.track?.('exact_question_opened', { content_id: `${at + 1} ${questions[at].title}` }); });
 $('#board').append(...questions.map((q, i) => el('button', { type: 'button', onclick: () => { open(i); $('#card').scrollIntoView(); } }, String(i + 1))));
 open(0);
 </script>
