@@ -30,7 +30,7 @@
 <p>No AI marks the answers. Each one is worked out in code, twice, with two different methods.</p>
 <p><strong>Where it stands.</strong> The questions and the test runner are finished. No AI model has been run through it yet, so there are no AI scores to show.</p></section>
 </main>
-<footer>Built by Vatsal Pareshkumar, BSc Artificial Intelligence, De Montfort University.</footer>
+<footer>Built by Vatsal Pareshkumar, BSc Artificial Intelligence, De Montfort University.<p class="counts">Vercel counts visits to this page without cookies. If you say yes, Google Analytics also shows us how the page is used, with cookies that last up to two years. <button type="button" id="cookies">Cookie choice</button></p></footer>
 </div>
 <script type="module">
 import questions from './questions.js';
@@ -79,4 +79,5 @@ $('#next').onclick = () => {
 $('#board').append(...questions.map((q, i) => el('button', { type: 'button', onclick: () => { open(i); $('#card').scrollIntoView(); } }, String(i + 1))));
 open(0);
 </script>
+<script type="module" src="analytics.js"></script>
 </body></html>
