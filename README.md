@@ -8,11 +8,13 @@
 
 AI models can recite a formula. The harder part is knowing which market rule changes the number. UK money markets count 365 days in a year and US ones count 360. Get that wrong on a £100m trade and the mistake costs thousands.
 
+**Play it on your phone.** Every question is in plain words with three or four answers to tap. One is right. The rest are the exact numbers that real mistakes give.
+
 Each question carries the exact wrong answers that known mistakes produce. So QuantTrap doesn't only say "wrong", it says **which mistake you made**.
 
 ## See it
 
-![A wrong answer opens a hole in the board and names the mistake](docs/images/trap.png)
+![A wrong answer, with the mistake named underneath](docs/images/trap.png)
 
 ## The ten traps
 
@@ -48,7 +50,7 @@ git clone https://github.com/userVatsal/micro1-eval && cd micro1-eval
 python3 -m http.server -d web 8000
 ```
 
-Then open <http://localhost:8000>. The page runs this project's own Python inside the browser, so it always matches the code, and nothing you type is sent anywhere. After changing the code, run `python3 web/build.py`; a test fails if you forget.
+Then open <http://localhost:8000>. The questions on the page are made from `tasks/tasks.jsonl`, and a test checks every answer choice with the same marker the models get. After changing a question, run `python3 web/build.py`; a test fails if you forget.
 
 To test AI models:
 
@@ -57,7 +59,7 @@ pip install -r requirements.txt
 cp .env.example .env              # then add your API keys
 python run_eval.py selfcheck      # free, proves the marker works
 python run_eval.py run            # calls the models and writes a report
-python -m pytest -q               # 53 tests
+python -m pytest -q               # 54 tests
 ```
 
 A full run is about 360 calls and roughly US$5 to $30. The [full guide](docs/GUIDE.md) covers model options, scoring rules, sources and costs.
@@ -69,7 +71,7 @@ A full run is about 360 calls and roughly US$5 to $30. The [full guide](docs/GUI
 | `tasks/tasks.jsonl` | The 30 questions, answers and traps |
 | `quanttrap/` | Question builder, marker, model runner and reports |
 | `web/` | The board game |
-| `tests/` | 53 tests, including the second working-out of every answer |
+| `tests/` | 54 tests, including the second working-out of every answer |
 
 Made for the micro1 hackathon, November 2026. The code was written with help from an AI coding assistant.
 

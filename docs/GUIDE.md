@@ -94,7 +94,7 @@ python run_eval.py run --run-id 20261102-101500           # resume an interrupte
 python run_eval.py grade results/<run_id>                 # re-grade stored outputs, no API calls
 python run_eval.py readme-results results/<run_id>        # paste the results table into this README
 python run_eval.py package                                # build submission zip; refuses if it finds keys
-python -m pytest -q                                       # 53 tests: reference answers, grader, web page
+python -m pytest -q                                       # 54 tests: reference answers, grader, web page
 python run_eval.py run --models mock:oracle mock:trap     # full pipeline offline with fake models
 ```
 
